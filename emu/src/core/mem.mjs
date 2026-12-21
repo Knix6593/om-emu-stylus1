@@ -68,7 +68,7 @@ export function setWatchpoints(list, hooks = WHOOK) {
   for (const r of WL) for (let p = Math.floor(r.lo / 65536); p <= Math.floor((r.hi - 1) / 65536) && p < 65536; p++) WPG[p] = 1;
   maskWatchedPages();
 }
-function maskWatchedPages() { if (WON) for (let p = 0; p < 65536; p++) if (WPG[p] !== 0) { RP[p] = -1; WP[p] = -1; } }
+function maskWatchedPages() { if (WON) for (let p = 0; p < 65536; p++) if (WPG[p] !== 0) { RP[p] = -1; WP[p] = -1; } dcMask(); }
 function restorePage(p) {             // addRegion's fast entries for a page (its RAM store entry stays lazy)
   RP[p] = -1; WP[p] = -1;
   const list = PAGES[p];
@@ -86,6 +86,70 @@ function watchCheck(a, w, dir, v) {
     }
   }
 }
+// ---- the data cache (off unless OM_EMU_DCACHE=1 or setDataCache(true); A-DCACHE) -----------------------------------
+// A write-back data cache per core, as the E-PM2's MN103 cores have (CHCTR 0x8070: the boot sets I and D enable; no
+// code sets the write-mode bits, so they keep the reset value; write-back is I, AM33-2's CHCTR layout). Modelled only
+// as far as a held store goes: a CPU store through a cached view of RAM (0x6xxxxxxx, 0x7xxxxxxx) writes into its
+// 16-byte line (the line is first filled from memory) and not into memory; a CPU load through a cached view sees the
+// lines of its own core; an uncached load (0xAxxxxxxx, 0xBxxxxxxx), the other core, a device (DMA) and a code fetch
+// see memory. A line goes back to memory when the core holds more than DC_LINES lines (the oldest first) and at every
+// store to its core's CHCTR (0x8070, any value: the cache operations). Stores are held only while the core's CHCTR
+// has its D-cache enable (bit 1) set: at boot and inside the firmware's flush routine (0x7E45DA9D clears it, waits on
+// bit 3, reads 2 x 512 words at 0x28A00000 and 0x28A80000, then invalidates) they go to memory. Reads stay unallocated.
+// While on, every cached page's store entry is off (slowSt) and a page's load entry is off while it holds a line.
+const DC_LINE = 16, DC_ADDR = 0x8070;
+export let DC_LINES = 1024;
+let DC = null;                                        // core number -> Map(physical line offset -> {d: bytes, p: VA page})
+const DCP = new Int32Array(65536);                    // VA page -> held lines read through it (its load entry is off)
+export const DCSTAT = { held: 0, written: 0, flushes: 0 };
+const dcCached = (a) => { const t = (a >>> 28); return t === 6 || t === 7; };
+function dcCore() { const b = RP[0]; return b >= 0 ? U8[b + 0x8050] : 0; }
+function dcOn() { const b = RP[0]; return b >= 0 && (U8[b + DC_ADDR] & 2) !== 0; }   // CHCTR bit 1: D-cache enable
+function dcMap() { const c = dcCore(); let m = DC.get(c); if (m === undefined) DC.set(c, m = new Map()); return m; }
+export function setDataCache(on, lines = DC_LINES) {
+  if (DC !== null) dcFlushAll();
+  DC_LINES = lines;
+  DC = on ? new Map() : null;
+  DCP.fill(0); DCSTAT.held = 0; DCSTAT.written = 0; DCSTAT.flushes = 0;
+  for (let p = 0; p < 65536; p++) restorePage(p);
+  maskWatchedPages();
+}
+export const dataCacheOn = () => DC !== null;
+function dcMask() { if (DC !== null) { for (let p = 0x6000; p < 0x8000; p++) WP[p] = -1; WP[0] = -1; for (let p = 0; p < 65536; p++) if (DCP[p] > 0) RP[p] = -1; } }
+function dcWriteBack(m, line, e) {
+  U8.set(e.d, line);
+  if (CODEPG[line >>> 12] !== 0) smcHook(line);
+  m.delete(line);
+  if (--DCP[e.p] === 0 && WPG[e.p] === 0) { restorePage(e.p); WP[e.p] = -1; }   // its load entry back; stores stay slow
+  DCSTAT.written++;
+}
+export function dcFlushAll() {
+  if (DC === null) return;
+  for (const m of DC.values()) for (const [line, e] of [...m]) dcWriteBack(m, line, e);
+  DCSTAT.flushes++;
+}
+function dcFlushCore() { const m = DC.get(dcCore()); if (m !== undefined) for (const [line, e] of [...m]) dcWriteBack(m, line, e); DCSTAT.flushes++; }
+function dcStore(a, o, v, w) {
+  const m = dcMap(), line = o & ~(DC_LINE - 1);
+  let e = m.get(line);
+  if (e === undefined) {
+    e = { d: U8.slice(line, line + DC_LINE), p: a >>> 16 };
+    if (DCP[e.p]++ === 0) RP[e.p] = -1;
+    DCSTAT.held++;
+  } else m.delete(line);                              // the newest at the end (the eviction order)
+  m.set(line, e);
+  const i = o - line;
+  for (let k = 0; k < w; k++) e.d[i + k] = (v >>> (8 * k)) & 0xff;
+  if (m.size > DC_LINES) { const [l0, e0] = m.entries().next().value; dcWriteBack(m, l0, e0); }
+}
+function dcLoad(o, w) {
+  const m = DC.get(dcCore());
+  const e = m === undefined ? undefined : m.get(o & ~(DC_LINE - 1));
+  if (e === undefined) return ramRead(o, w);
+  const i = o & (DC_LINE - 1);
+  return w === 4 ? (e.d[i] | e.d[i + 1] << 8 | e.d[i + 2] << 16 | e.d[i + 3] << 24) : w === 2 ? (e.d[i] | e.d[i + 1] << 8) : e.d[i];
+}
+
 // The CPU's last I/O access (a device, the lab stub or a ROM device's write): the insns
 // count and pc of the accessing instruction. An I/O access from an instruction that is not its TB's last ends the
 // TB there, so the next instruction starts a TB either way (interp.mjs refusal c).
@@ -121,6 +185,8 @@ export function initMemory(dramBytes) {
   RP.fill(-1); WP.fill(-1); WPL.fill(-1);
   PAGES = new Array(65536).fill(null);
   MT = null; WON = false; WL = []; WPG.fill(0); WHIT = null; WHOOK = { stop() {}, log() {} };
+  DC = (globalThis.process?.env?.OM_EMU_DCACHE === '1') ? new Map() : null; DCP.fill(0);
+  DCSTAT.held = 0; DCSTAT.written = 0; DCSTAT.flushes = 0;
   CODEPG = new Uint8Array((TOTAL >>> 12) + 1);
   winNext = DRAM_OFF + dramBytes;
   stub = null;
@@ -165,6 +231,7 @@ export function addRegion(r) {
       if (WPG[p] !== 0) RP[p] = -1;                   // a watched page keeps its fast entries off (maskWatchedPages)
     }
   }
+  dcMask();
   return r;
 }
 // Re-point whole 64 KiB pages [base, base + size) (the bus window, A17): their regions and page-table
@@ -180,6 +247,8 @@ export function pageState(p) { return { list: PAGES[p], rp: RP[p], wp: WP[p], wp
 export function setPageState(p, s) {
   PAGES[p] = s.list; RP[p] = s.rp; WP[p] = s.wp; WPL[p] = s.wpl;
   if (WPG[p] !== 0) { RP[p] = -1; WP[p] = -1; }
+  if (DC !== null && (p === 0 || (p >= 0x6000 && p < 0x8000))) WP[p] = -1;
+  if (DC !== null && DCP[p] > 0) RP[p] = -1;
 }
 export function findRegion(a) {
   a >>>= 0;
@@ -210,9 +279,9 @@ function slowLd(a, w) {
     throw new Fault(2, a);
   }
   if (r.kind !== K_MMIO) {
-    if (!WON) return ramRead(r.off + ((a >>> 0) - r.base), w);
-    const v = ramRead(r.off + ((a >>> 0) - r.base), w);
-    watchCheck(a, w, 0, v);
+    const o = r.off + ((a >>> 0) - r.base);
+    const v = DC !== null && r.kind === K_RAM && dcCached(a) ? dcLoad(o, w) : ramRead(o, w);
+    if (WON) watchCheck(a, w, 0, v);
     return v;
   }
   // A region marked ram (the bus window's pages off bus DRAM) is RAM or unassigned memory: no I/O of its own
@@ -244,6 +313,14 @@ function slowSt(a, v, w) {
     if (r.kind === K_RAM) {
       const o = r.off + ((a >>> 0) - r.base), p = a >>> 16;
       DIRTY[o >>> 16] = 1;
+      if (DC !== null) {
+        if (WON) watchCheck(a, w, 1, w === 4 ? v : v & (w === 2 ? 0xffff : 0xff));
+        if (dcCached(a) && dcOn()) { dcStore(a, o, v, w); return; }
+        if (p !== 0 && WPL[p] >= 0 && WPG[p] === 0) WP[p] = WPL[p];      // an uncached page: its fast store path
+        ramWrite(o, v, w);
+        if (p === 0 && ((a >>> 0) & 0xfffe) === DC_ADDR) dcFlushCore();   // CHCTR: the cache operations
+        return;
+      }
       if (WPL[p] >= 0 && WPG[p] === 0) WP[p] = WPL[p];   // a whole RAM page, not watched: its fast store path from now on
       if (WON) watchCheck(a, w, 1, w === 4 ? v : v & (w === 2 ? 0xffff : 0xff));
       ramWrite(o, v, w);
@@ -346,6 +423,12 @@ export function dbgRead(a, n) {
     if (r !== null && r.kind !== K_MMIO) {
       const len = Math.min(n - i, r.end - pos), o = r.off + (pos - r.base);
       out.set(U8.subarray(o, o + len), i);
+      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(0)) {   // what core 0's cached loads see
+        for (const [line, e] of DC.get(0)) {
+          const lo = Math.max(line, o), hi = Math.min(line + DC_LINE, o + len);
+          for (let x = lo; x < hi; x++) out[i + x - o] = e.d[x - line];
+        }
+      }
       i += len; pos = (pos + len) >>> 0; continue;
     }
     let end = r !== null ? r.end : nextRegionStart(pos);
@@ -391,6 +474,12 @@ export function dbgWrite(a, bytes) {
     if (r !== null && r.kind !== K_MMIO) {
       const len = Math.min(n - i, r.end - pos), o = r.off + (pos - r.base);
       U8.set(bytes.subarray(i, i + len), o);
+      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(0)) {   // core 0's held lines take the bytes too
+        for (const [line, e] of DC.get(0)) {
+          const lo = Math.max(line, o), hi = Math.min(line + DC_LINE, o + len);
+          for (let x = lo; x < hi; x++) e.d[x - line] = bytes[i + x - o];
+        }
+      }
       markDirty(o, len);
       invalidateRange(o, len);
       i += len; pos = (pos + len) >>> 0; continue;
@@ -418,6 +507,7 @@ export function phys(a) { return codePhys(a); }
 // shallow copy: the region objects are shared), the code-page marks (CODEPG), the I/O and store records of the kick
 // refusals (IO, CST) and the window allocator go with it. Watched pages keep their fast entries off after a restore.
 export function memSnapshot() {
+  dcFlushAll();
   const pages = [];
   for (let p = 0; p < DIRTY.length; p++) if (DIRTY[p] !== 0) pages.push(p);
   const data = new Uint8Array(pages.length << 16);
