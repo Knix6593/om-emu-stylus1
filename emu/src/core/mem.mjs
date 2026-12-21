@@ -98,6 +98,11 @@ function watchCheck(a, w, dir, v) {
 // While on, every cached page's store entry is off (slowSt) and a page's load entry is off while it holds a line.
 const DC_LINE = 16, DC_ADDR = 0x8070;
 export let DC_LINES = 1024;
+// A held line goes back to memory once no store has touched it for DC_AGE instructions: the eviction pressure of the
+// real cache, which also allocates on reads (not modelled). Calibrated by the camera (I): a store read uncached a few
+// hundred instructions later saw memory (webcam-12, the task entry), one read 500 ms later saw the store (webcam-13,
+// the Backlit LCD level word).
+export let DC_AGE = Number(globalThis.process?.env?.OM_EMU_DCACHE_AGE ?? 10000);
 let DC = null;                                        // core number -> Map(physical line offset -> {d: bytes, p: VA page})
 const DCP = new Int32Array(65536);                    // VA page -> held lines read through it (its load entry is off)
 export const DCSTAT = { held: 0, written: 0, flushes: 0 };
@@ -142,14 +147,20 @@ function dcStore(a, o, v, w) {
   const m = dcMap(), line = o & ~(DC_LINE - 1);
   let e = m.get(line);
   if (e === undefined) {
-    e = { d: U8.slice(line, line + DC_LINE), p: a >>> 16 };
+    e = { d: U8.slice(line, line + DC_LINE), p: a >>> 16, t: 0 };
     if (DCP[e.p]++ === 0) { RP[e.p] = -1; RP[e.p + 0x4000] = -1; }
     DCSTAT.held++;
   } else m.delete(line);                              // the newest at the end (the eviction order)
+  e.t = ctx.insns();
   m.set(line, e);
   const i = o - line;
   for (let k = 0; k < w; k++) e.d[i + k] = (v >>> (8 * k)) & 0xff;
   if (m.size > DC_LINES) { const [l0, e0] = m.entries().next().value; dcWriteBack(m, l0, e0); }
+}
+function dcAge() {                                    // write back the lines no store touched for DC_AGE instructions
+  const m = DC.get(0); if (m === undefined || m.size === 0) return;
+  const now = ctx.insns();
+  for (const [line, e] of m) { if (now - e.t < DC_AGE) break; dcWriteBack(m, line, e); }
 }
 function dcLoad(o, w) {
   const m = DC.get(dcCore());
@@ -289,6 +300,7 @@ function slowLd(a, w) {
   }
   if (r.kind !== K_MMIO) {
     const o = r.off + ((a >>> 0) - r.base);
+    if (DC !== null) dcAge();
     const v = DC !== null && r.kind === K_RAM && dcCached(a) ? dcLoad(o, w) : ramRead(o, w);
     if (WON) watchCheck(a, w, 0, v);
     return v;
@@ -323,6 +335,7 @@ function slowSt(a, v, w) {
       const o = r.off + ((a >>> 0) - r.base), p = a >>> 16;
       DIRTY[o >>> 16] = 1;
       if (DC !== null) {
+        dcAge();
         if (WON) watchCheck(a, w, 1, w === 4 ? v : v & (w === 2 ? 0xffff : 0xff));
         if (dcCached(a) && dcOn()) { dcStore(a, o, v, w); return; }
         if (p !== 0 && WPL[p] >= 0 && WPG[p] === 0) WP[p] = WPL[p];      // an uncached page: its fast store path
