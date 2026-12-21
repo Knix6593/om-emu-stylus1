@@ -115,12 +115,19 @@ export function setDataCache(on, lines = DC_LINES) {
   maskWatchedPages();
 }
 export const dataCacheOn = () => DC !== null;
+export function dcProbe(a) {                           // debug: what the model holds for a cached address
+  const r = findRegion(a); if (r === null) return null;
+  const o = r.off + ((a >>> 0) - r.base), line = o & ~(DC_LINE - 1), out = { rp: RP[a >>> 16], dcp: DCP[a >>> 16], core: dcCore(), on: dcOn(), lines: {} };
+  for (const [c, m] of DC ?? []) { const e = m.get(line); if (e) out.lines[c] = { p: e.p.toString(16), d: Array.from(e.d) }; }
+  out.mem = Array.from(U8.slice(line, line + DC_LINE));
+  return out;
+}
 function dcMask() { if (DC !== null) { for (let p = 0x6000; p < 0x8000; p++) WP[p] = -1; WP[0] = -1; for (let p = 0; p < 65536; p++) if (DCP[p] > 0) RP[p] = -1; } }
 function dcWriteBack(m, line, e) {
   U8.set(e.d, line);
   if (CODEPG[line >>> 12] !== 0) smcHook(line);
   m.delete(line);
-  if (--DCP[e.p] === 0 && WPG[e.p] === 0) { restorePage(e.p); WP[e.p] = -1; }   // its load entry back; stores stay slow
+  if (--DCP[e.p] === 0 && WPG[e.p] === 0) { restorePage(e.p); WP[e.p] = -1; restorePage(e.p + 0x4000); }   // its load entry back; stores stay slow
   DCSTAT.written++;
 }
 export function dcFlushAll() {
@@ -134,7 +141,7 @@ function dcStore(a, o, v, w) {
   let e = m.get(line);
   if (e === undefined) {
     e = { d: U8.slice(line, line + DC_LINE), p: a >>> 16 };
-    if (DCP[e.p]++ === 0) RP[e.p] = -1;
+    if (DCP[e.p]++ === 0) { RP[e.p] = -1; RP[e.p + 0x4000] = -1; }
     DCSTAT.held++;
   } else m.delete(line);                              // the newest at the end (the eviction order)
   m.set(line, e);
@@ -423,8 +430,8 @@ export function dbgRead(a, n) {
     if (r !== null && r.kind !== K_MMIO) {
       const len = Math.min(n - i, r.end - pos), o = r.off + (pos - r.base);
       out.set(U8.subarray(o, o + len), i);
-      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(0)) {   // what core 0's cached loads see
-        for (const [line, e] of DC.get(0)) {
+      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(dcCore())) {   // what the running core's cached loads see (the HLE hooks)
+        for (const [line, e] of DC.get(dcCore())) {
           const lo = Math.max(line, o), hi = Math.min(line + DC_LINE, o + len);
           for (let x = lo; x < hi; x++) out[i + x - o] = e.d[x - line];
         }
@@ -474,8 +481,8 @@ export function dbgWrite(a, bytes) {
     if (r !== null && r.kind !== K_MMIO) {
       const len = Math.min(n - i, r.end - pos), o = r.off + (pos - r.base);
       U8.set(bytes.subarray(i, i + len), o);
-      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(0)) {   // core 0's held lines take the bytes too
-        for (const [line, e] of DC.get(0)) {
+      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(dcCore())) {   // the running core's held lines take the bytes too
+        for (const [line, e] of DC.get(dcCore())) {
           const lo = Math.max(line, o), hi = Math.min(line + DC_LINE, o + len);
           for (let x = lo; x < hi; x++) e.d[x - line] = bytes[i + x - o];
         }
