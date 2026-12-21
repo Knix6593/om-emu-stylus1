@@ -87,12 +87,11 @@ function watchCheck(a, w, dir, v) {
   }
 }
 // ---- the data cache (off unless OM_EMU_DCACHE=1 or setDataCache(true); A-DCACHE) -----------------------------------
-// A write-back data cache per core, as the E-PM2's MN103 cores have (CHCTR 0x8070: the boot sets I and D enable; no
+// A write-back data cache, as the E-PM2's MN103 cores have (CHCTR 0x8070: the boot sets I and D enable; no
 // code sets the write-mode bits, so they keep the reset value; write-back is I, AM33-2's CHCTR layout). Modelled only
 // as far as a held store goes: a CPU store through a cached view of RAM (0x6xxxxxxx, 0x7xxxxxxx) writes into its
 // 16-byte line (the line is first filled from memory) and not into memory; a CPU load through a cached view sees the
-// lines of its own core; an uncached load (0xAxxxxxxx, 0xBxxxxxxx), the other core, a device (DMA) and a code fetch
-// see memory. A line goes back to memory when the core holds more than DC_LINES lines (the oldest first) and at every
+// held lines (either core); an uncached load (0xAxxxxxxx, 0xBxxxxxxx), a device (DMA) and a code fetch see memory. A line goes back to memory when the core holds more than DC_LINES lines (the oldest first) and at every
 // store to its core's CHCTR (0x8070, any value: the cache operations). Stores are held only while the core's CHCTR
 // has its D-cache enable (bit 1) set: at boot and inside the firmware's flush routine (0x7E45DA9D clears it, waits on
 // bit 3, reads 2 x 512 words at 0x28A00000 and 0x28A80000, then invalidates) they go to memory. Reads stay unallocated.
@@ -103,7 +102,10 @@ let DC = null;                                        // core number -> Map(phys
 const DCP = new Int32Array(65536);                    // VA page -> held lines read through it (its load entry is off)
 export const DCSTAT = { held: 0, written: 0, flushes: 0 };
 const dcCached = (a) => { const t = (a >>> 28); return t === 6 || t === 7; };
-function dcCore() { const b = RP[0]; return b >= 0 ? U8[b + 0x8050] : 0; }
+// The two cores' caches are coherent with each other: modelled as one set of lines (the core number is 0 for both).
+// Separate sets do not boot the stock firmware: a task's first frame written by one core is read by the other (a
+// return to 0 from the kernel's 0x7E436F80), so the hardware keeps the cores coherent (I: the mechanism is unknown).
+function dcCore() { return 0; }
 function dcOn() { const b = RP[0]; return b >= 0 && (U8[b + DC_ADDR] & 2) !== 0; }   // CHCTR bit 1: D-cache enable
 function dcMap() { const c = dcCore(); let m = DC.get(c); if (m === undefined) DC.set(c, m = new Map()); return m; }
 export function setDataCache(on, lines = DC_LINES) {
@@ -481,8 +483,8 @@ export function dbgWrite(a, bytes) {
     if (r !== null && r.kind !== K_MMIO) {
       const len = Math.min(n - i, r.end - pos), o = r.off + (pos - r.base);
       U8.set(bytes.subarray(i, i + len), o);
-      if (DC !== null && r.kind === K_RAM && dcCached(pos) && DC.has(dcCore())) {   // the running core's held lines take the bytes too
-        for (const [line, e] of DC.get(dcCore())) {
+      if (DC !== null && r.kind === K_RAM) for (const m of DC.values()) {   // every core's held lines take the bytes too
+        for (const [line, e] of m) {
           const lo = Math.max(line, o), hi = Math.min(line + DC_LINE, o + len);
           for (let x = lo; x < hi; x++) e.d[x - line] = bytes[i + x - o];
         }
