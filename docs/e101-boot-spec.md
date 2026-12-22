@@ -118,6 +118,7 @@ touched without a card.
 | S-TAKEAPI | `0x7e67e502` | live view's start (TAKE_FUNC 0x19) and PLAY's 80:5 and 80:1 answered "done" | stand-in |
 | S-IMG | `0x7e5455bf` | the IMG engine's job wait answered "finished, result 0" | stand-in |
 | S-ACC | `0x7e4585dc`, `0x7e4584a4` | with a tilt only: the accelerometer's sample | stand-in |
+| S-USBRX | `0x7f08f25d` | with `lab.usbRx` only: the USB task's answer to a data-phase receive (host to camera), the bytes copied to the buffer; the stock helpers `0x7f08ebb8`, `0x7f08ec2e` and their buffer check `0x7f08f4ab` run | stand-in |
 | S-KEYON | `0x7e50b50d` posted | a ladder key's key-on handler posted directly (the GIO pin interrupt is not modelled) | D the handler |
 
 Observers (the pc left alone): the boot marks `0x7e426511`, the error log `0x7e426d4b`, the application's events

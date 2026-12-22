@@ -415,6 +415,20 @@ export function createE101({ rom, blocks, log = null, flashState = null, flashWr
   let accPhase = 0;
   e.hook(0x7E4585DC, 'S-ACC-ring', () => { if (!e.tilt) return; accPhase ^= 1; e.ret(accPhase ? 1 : 0); });
   e.hook(0x7E4584A4, 'S-ACC-out', () => { if (!e.tilt) return; const a = R[A0 + 3] >>> 0; e.w32(a, e.tilt[0] | 0); e.w32(a + 4, e.tilt[1] | 0); e.w32(a + 8, e.tilt[2] | 0); R[D0 + 3] = 0; });
+  // S-USBRX (off unless lab.usbRx is set): the host's data phase of a PTP operation (host to camera). The stock receive
+  // helpers run: 0x7f08ebb8 (the 12-byte container header, then the data phase's length) and 0x7f08ec2e (the next
+  // bytes), both through 0x7f08f226, whose check 0x7f08f4ab refuses a buffer at an odd address or with bit 30 set (the
+  // cached views 0x4xxxxxxx-0x7xxxxxxx; it answers 1 and moves nothing, D). Only 0x7f08f226's request to the USB task
+  // (the call of 0x7e50689f at 0x7f08f25d, message a2 = {u32 bytes, u32 buffer, ..}) is answered: the next bytes of
+  // lab.usbRx.data go to the buffer and the request answers 0. lab.usbRx = {data: Uint8Array (header and data), off}
+  e.usbRx = null;
+  e.hook(0x7F08F25D, 'S-USBRX', () => {
+    const rx = e.usbRx;
+    if (!rx) return;
+    const m = R[A0 + 2] >>> 0, n = e.r32(m) >>> 0, dst = e.r32(m + 4) >>> 0, k = Math.min(n, rx.data.length - rx.off);
+    e.wr(dst, rx.data.subarray(rx.off, rx.off + k)); rx.off += k;
+    R[D0] = 0; R[PC] = 0x7F08F264 | 0;
+  });
   // lab.at(labMs, fn): fn(lab) once when lab time reaches labMs (scripted inputs, S-CAM's command 7)
   e.sched = [];
   e.at = (ms, fn) => { e.sched.push([ms * 1e6, fn]); e.sched.sort((a, b) => a[0] - b[0]); };
