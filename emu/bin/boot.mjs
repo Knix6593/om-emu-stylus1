@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The boot lab (src/boot/, docs/e101-boot-spec.md): a body's firmware from its reset vector, its start reported, its
-// update path, its menus driven by keys and composed into screenshots, its menu tree crawled. One body boots: E101
-// (E-PM2), the default model here (--model; OM_EMU_MODEL).
+// update path, its menus driven by keys and composed into screenshots, its menu tree crawled. Two bodies boot: E101
+// (E-PM2), the default model here, and E111 (STYLUS 1) (--model; OM_EMU_MODEL).
 //   node emu/bin/boot.mjs report [--ms 2000]                      the start: console, tasks, events, error log, stand-ins
 //   node emu/bin/boot.mjs update [--ms 3000] [--no-ok] [--watch HEX[:NAME]]...   power-on with OK held: the update path
 //   node emu/bin/boot.mjs play OUTDIR STEP...                     scripted inputs and screenshots (OUTDIR/NAME.png)
@@ -16,6 +16,8 @@
 //   --fast            the quick start runs (S-NOFAST off); --cam, --img: S-CAM, S-IMG off (the firmware's own)
 //   --take-fake HEX,...  S-TAKEAPI's TAKE_FUNC commands (default 19; none); --api-fake Q:C,...  (default 80:5,80:1; none)
 //   --no-flash-write  S-FLASHWRITE and S-FLASHERASE off; --card-detect 0|1: the card-detect pin without a card
+//   --dial NAME       E111: the mode dial (P A S M IAUTO ART SCN MOVIE C1 C2; default P); the play step dial:NAME turns it
+//   --lens            E111: S-LENSMOVE off, the built-in lens's moves run natively (they never end: no motor)
 //   --boot-ms MS      play and crawl: the lab time before the first step (default 1500)
 // Play steps: w:MS (run lab time), key:NAME[:MS] (press for MS, default 120, release, then 400 ms), pin:HEX:LEVEL,
 // adc:CH:VALUE (CH * for every input), port:HEX (the system controller's port levels), tilt:X:Y:Z or tilt:off,
@@ -31,7 +33,7 @@ import { takeModel, importLab } from '../host/modelarg.mjs';
 // (not checks/lib/env.mjs: it imports the HLE lab, which does not load on a body without a port; a usage error is
 // reported here as its exitFor does: 'PROG: message' and the usage line, exit 2)
 
-const PROG = 'boot.mjs', BOOTS = { E101: '../src/boot/e101.mjs' };
+const PROG = 'boot.mjs', BOOTS = { E101: '../src/boot/e101.mjs', E111: '../src/boot/e111.mjs' };
 process.env.OM_EMU_MODEL ??= 'E101';
 const argv = takeModel(PROG, process.argv.slice(2));
 const MODEL = process.env.OM_EMU_MODEL;
@@ -42,7 +44,7 @@ const COMMON = [
   { opt: '--bin', type: 'path' }, { opt: '--state', type: 'path' }, { opt: '--card', type: 'path' }, { opt: '--card-img', type: 'path' },
   { opt: '--rtc', type: 'str' }, { opt: '--tilt', type: 'str' }, { opt: '--fast', type: 'flag' }, { opt: '--cam', type: 'flag' },
   { opt: '--img', type: 'flag' }, { opt: '--take-fake', type: 'str' }, { opt: '--api-fake', type: 'str' }, { opt: '--no-flash-write', type: 'flag' },
-  { opt: '--card-detect', type: 'int' }, { opt: '--boot-ms', type: 'number', default: 1500 },
+  { opt: '--card-detect', type: 'int' }, { opt: '--dial', type: 'str' }, { opt: '--lens', type: 'flag' }, { opt: '--boot-ms', type: 'number', default: 1500 },
 ];
 const SPECS = {
   report: [{ opt: '--ms', type: 'number', default: 2000 }],
@@ -62,9 +64,9 @@ try { opts = parseArgs(`${PROG} ${cmd}`, argv.slice(1), [...COMMON, ...SPECS[cmd
 }
 
 const host = await importLab(PROG, new URL('../host/boot.mjs', import.meta.url).href);
-const { createE101, tasks } = await importLab(PROG, new URL(BOOTS[MODEL], import.meta.url).href);
+const body = await importLab(PROG, new URL(BOOTS[MODEL], import.meta.url).href), { tasks } = body, createBody = body[`create${MODEL}`];
 const { compose } = await import('../src/boot/e101screen.mjs');
-const { KEYS, press, release } = await import('../src/boot/e101keys.mjs');
+const { KEYS, press, release, DIAL, setDial } = await import(`../src/boot/${MODEL.toLowerCase()}keys.mjs`);
 const { buildFat16, listFat } = await import('../src/boot/e101card.mjs');
 const { MODELS } = await import('../src/fw/models.mjs');
 const { binPin, REPO } = await import('../host/blobs.mjs');
@@ -91,7 +93,8 @@ const bodyOpts = {
   ...(opts.take_fake !== undefined ? { takeFake: list(opts.take_fake, (x) => parseInt(x, 16)) } : {}),
   ...(opts.api_fake !== undefined ? { apiFake: list(opts.api_fake, (x) => x) } : {}),
 };
-const e = createE101(bodyOpts);
+if (opts.dial !== undefined && !DIAL?.[opts.dial]) fail(2, `--dial ${opts.dial}: ${DIAL ? `one of ${Object.keys(DIAL).join(', ')}` : `${MODEL} has no mode dial`}`);
+const e = createBody({ ...bodyOpts, ...(opts.dial ? { dial: opts.dial } : {}), ...(opts.lens ? { lens: true } : {}) });
 const labMs = () => e.labMs();
 const CON = (s) => s.split('\n').filter((l) => !/TAG_NOT_EXIST|^ 0000/.test(l));
 
@@ -123,8 +126,8 @@ if (cmd === 'report') {
 }
 
 if (cmd === 'update') {
-  if (!opts.no_ok) e.pins.set(0x35, 0);
-  const W = { '7e5056ab': 'update flag byte cleared (OK held)', '7e504629': 'boot task takes the UPDATE branch', '7e504631': 'boot task takes the NORMAL branch',
+  if (!opts.no_ok) e.pins.set(KEYS.OK.pin, 0);
+  const W = MODEL === 'E111' ? { '7e1ab502': 'update flag byte cleared (OK held)', '7e1f289d': 'FIRMUP_CLI task body', '7e1f294c': 'firmup: binary file found', '7e1f2d1a': 'FIRMUP_SRV task body' } : { '7e5056ab': 'update flag byte cleared (OK held)', '7e504629': 'boot task takes the UPDATE branch', '7e504631': 'boot task takes the NORMAL branch',
     '7e504c18': 'segment-2 load call', '7e54350e': 'FIRMUP_CLI task body', '7e5435bd': 'firmup: binary file found', '7e5436c2': 'firmup: Are?', '7e54398b': 'FIRMUP_SRV task body' };
   for (const w of opts.watch) { const [p, ...n] = w.split(':'); W[p.toLowerCase().replace(/^0x/, '')] = n.join(':') || 'watched pc'; }
   const seen = {};
@@ -147,11 +150,13 @@ const saveAll = () => {
 const out = opts.outdir;
 fs.mkdirSync(out, { recursive: true });
 
+// the GUI's log functions (text in a1; the second with a value in d0)
+const GUILOG = { E101: [0x7ECE631E, 0x7ECE6333], E111: [0x7E9C0BF2, 0x7E9C0C07] }[MODEL];
 if (cmd === 'play') {
   const glog = [];
   if (opts.gui_log) {
-    e.hook(0x7ECE6333, 'guilogv', () => { const s = e.cstr(R[A1] >>> 0, 60); if (/RCV_EV|key_event|keyID|state = /.test(s)) glog.push(`${labMs().toFixed(0)} ${s} ${h8(R[D0])}`); });
-    e.hook(0x7ECE631E, 'guilog', () => { const s = e.cstr(R[A1] >>> 0, 60); if (opts.gui_log === 2 && !/getSetting|TouchPanel|EXCLUSIVE|waitEvent|isBackLight|NormalProc|updateResearch|getKeyState|getMedia|getExistMedia/.test(s)) glog.push(`${labMs().toFixed(0)} ${s}`); });
+    e.hook(GUILOG[1], 'guilogv', () => { const s = e.cstr(R[A1] >>> 0, 60); if (/RCV_EV|key_event|keyID|state = /.test(s)) glog.push(`${labMs().toFixed(0)} ${s} ${h8(R[D0])}`); });
+    e.hook(GUILOG[0], 'guilog', () => { const s = e.cstr(R[A1] >>> 0, 60); if (opts.gui_log === 2 && !/getSetting|TouchPanel|EXCLUSIVE|waitEvent|isBackLight|NormalProc|updateResearch|getKeyState|getMedia|getExistMedia/.test(s)) glog.push(`${labMs().toFixed(0)} ${s}`); });
   }
   const run = (ms) => { const r = e.run({ maxLabMs: ms, maxMs: 600000 }); if (r.why !== 'labtime') { console.log('STOP', JSON.stringify(r)); process.exit(2); } };
   run(opts.boot_ms);
@@ -163,6 +168,7 @@ if (cmd === 'play') {
     else if (f[0] === 'tilt') e.tilt = f[1] === 'off' ? null : [Number(f[1]), Number(f[2]), Number(f[3])];
     else if (f[0] === 'port') e.setPorts(parseInt(f[1], 16));
     else if (f[0] === 'key') { if (!KEYS[f[1]]) { console.log('unknown key', f[1]); process.exit(2); } press(e, f[1]); run(Number(f[2] || 120)); release(e, f[1]); run(400); }
+    else if (f[0] === 'dial') { if (!DIAL?.[f[1]]) { console.log('unknown dial position', f[1]); process.exit(2); } setDial(e, f[1]); }
     else if (f[0] === 'shot') { const file = path.join(out, f[1] + '.png'); host.writePng(file, compose(e)); console.log('shot', file, 'osd runs', e.osd.runs, e.videoRom != null ? 'rom picture 0x' + e.videoRom.toString(16) : ''); }
     else { console.log('unknown step', step); process.exit(2); }
     if (glog.length) console.log(`[${step}] ` + glog.splice(0).slice(-opts.gui_lines).join(' | '));

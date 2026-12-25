@@ -1432,6 +1432,34 @@ export const MODELS = {
       reset_head: null,
     },
   },
+  // STYLUS 1 (E111, firmware 2.004): a TruePic VI bridge camera, the boot lab only (src/boot/e111.mjs,
+  // docs/e111-boot-spec.md). Its board facts are E101's where the run in the boot lab bore them out; no HLE lab port
+  E111: {
+    name: 'STYLUS 1', bin: 'OLY_E_111_2004_0000_0000.BIN', version: '2.004', res_block: 'blk00f00000.OE.0101.bin',
+    // the main block (OE, flags 0x0100, load 0x402c0000), descrambled
+    rom_len: 0xF00000 - 0x40, rom_sha256: '8822de17fb5fc7bc9e0069027bd0756de08ac0a09ea58cbf132372ce274453bd',
+    // the reset head's jump: mov 0x7e0e10fa,a0; jmp (a0)
+    image_base: 0x7E0E1020,
+    panels: { tft: [640, 480], evf: [800, 600] },
+    card_fs: { native: false, why: 'no lab session on E111: its card runs in the boot lab' },
+    res: { font_limit: null, string_limit: null },
+    gui: { stride: 896, height: 600, banks: [], kind3: [0xBE0EDA00, 600] },
+    prop: { evf_code: null },
+    board: {
+      family: 'E118',
+      // hardware semaphores: the lock helper 0x7e118820 picks +0, +2, +4 or +6 (the E-PM2's has +0 and +4 only, D)
+      isc: { base: 0x8FE00000, stride: 2, groups: 4 },
+      intc: { banks: [0x99200000, 0x99300000], irqs: 125, irq_ipi: 123, ctl: null, kick_cross: true, irq_osd_engine: 54, irq_vsc0: 50 },
+      timer: { prescaler: 161, irq_base: 68 },
+      vsc: { base: 0x9F600000 },
+      engine: { base: 0x9F610000 },
+      core_byte: 0x8050,
+      dram_size: 512 << 20,
+      library: null, preload: [],
+      scratch: null,
+      reset_head: null,
+    },
+  },
 };
 export const codeOf = (m) => 'E' + m.bin.slice(6, 9);
 export const romPath = (m) => `unpacked/${codeOf(m)}/${m.bin}.blk00000000.OE.0100.bin`;
