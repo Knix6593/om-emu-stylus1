@@ -30,6 +30,7 @@ or its harness chooses to behave, treat it as the model's assumption, not as har
 | [om1-shutter-spec.md](om1-shutter-spec.md) | what S1, S2 and REC reach in the firmware, the image sensor stand-in (S-SCENE), and the camera application running natively |
 | [e101-boot-spec.md](e101-boot-spec.md) | the E-PM2 (E101) from its reset vector in the boot lab (`emu/src/boot/`): the machine it takes, its devices and stand-ins, its keys, what runs and what to trust |
 | [e111-boot-spec.md](e111-boot-spec.md) | the STYLUS 1 (E111) from its reset vector: what differs from the E-PM2, its lens, helper chip and keys |
+| [boot-debug.md](boot-debug.md) | testing firmware on the boot lab: the debugger, crash dumps, mods |
 
 The emulator's own documents are in `emu/` ([README](../emu/README.md), [ARCHITECTURE](../emu/ARCHITECTURE.md),
 [FIDELITY-NOTES](../emu/FIDELITY-NOTES.md)); the firmware-patch investigations are in `analysis/`

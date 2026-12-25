@@ -19,12 +19,12 @@
 // poll's predicate on the range can keep it from sleeping (the loop then runs on to its own halt).
 // Lab time does not move in a turn (FIDELITY 1.1). The harness talks to core 0 only: every turn ends on core 0.
 // A second core's stop at one of its own breakpoints calls the lab's onStop(pc, api), which returns 'go' (the handler
-// moved the pc), 'step' (run the instruction at the stop, then go on), or 'park' (with api.park(why): the core runs no
+// moved the pc), 'stop' (a debugger's breakpoint: the turn ends there and core 0's run pauses), 'step' (run the instruction at the stop, then go on), or 'park' (with api.park(why): the core runs no
 // more; the lab reports it). A fault parks the core with its trap line. Any error the handler throws parks it too, with
 // the error kept (problem()), so that a firmware outcome on core 2 never stops core 0 mid-instruction.
 import { R, S, PC, PSW, admits, execInterrupt, trapLines } from './cpu.mjs';
 import { run, coreInterp, setCoreInterp, setLocalPage, stepAny, RUN_VISIT, RUN_LIMIT, RUN_FAULT, RUN_BP } from './interp.mjs';
-import { Fault, K_RAM, U8, addRegion, allocWindow, markDirty, pageState, setPageState, IO, CST, dbgRead, dbgWrite } from './mem.mjs';
+import { Fault, K_RAM, U8, addRegion, allocWindow, markDirty, pageState, setPageState, IO, CST, dbgRead, dbgWrite, WHIT } from './mem.mjs';
 
 const CORE_S = ['insns', 'irqReq', 'irqWait', 'kick', 'exitReq', 'limit', 'fault', 'vectorPage'];
 export const CORE_PAGE = 0x0000, LOCAL_PAGE = 0x5000, CORE_ID = 0x8050;
@@ -51,7 +51,7 @@ export class Cores {
     this.m = m; this.intc = intc; this.second = second; this.quantum = quantum;
     this.cur = 0; this.q0 = 0; this.interleave = false;
     this.ctx = { 0: new Ctx(0), [second]: new Ctx(second) };
-    this.onStop = null;
+    this.onStop = null; this.wantStop = false;
     this.stats = { turns: 0, insns: 0, switches: 0, halts: 0, wakes: 0, skipped: 0 };
     this.problems = [];
     const c0 = this.ctx[0], c2 = this.ctx[second];
@@ -142,7 +142,11 @@ export class Cores {
       const n = S.insns - i0;
       this.q0 += n;
       if (r !== RUN_LIMIT || (S.limit && S.insns >= S.limit)) return r;
-      if (this.q0 >= this.quantum) { this.q0 = 0; this.turn(this.quantum); }
+      if (this.q0 >= this.quantum) {
+        this.q0 = 0; this.turn(this.quantum);
+        if (this.wantStop) { this.wantStop = false; return RUN_LIMIT; }
+        if (WHIT !== null) return RUN_VISIT;                 // the second core hit a debugger watchpoint
+      }
       if (n >= budget) return r;
       budget -= n; resumed = true;
     }
@@ -187,7 +191,7 @@ export class Cores {
         if (!(e instanceof Fault)) throw e;
         return this._fault(c, e);
       }
-      if (r === RUN_VISIT) { visit = true; if (used >= budget) return { kind: 'limit', pc: R[PC] >>> 0 }; continue; }
+      if (r === RUN_VISIT) { visit = true; if (WHIT !== null) return { kind: 'limit', pc: R[PC] >>> 0 }; if (used >= budget) return { kind: 'limit', pc: R[PC] >>> 0 }; continue; }
       if (r === RUN_LIMIT) { c.resumable = true; return { kind: 'limit', pc: R[PC] >>> 0 }; }
       if (r === RUN_FAULT) return this._fault(c, S.fault);
       // RUN_BP
@@ -219,6 +223,7 @@ export class Cores {
         this.problems.push(e); c.parked = `core ${this.second} at ${h8(pc)}: ${e.message}`;
         return { kind: 'parked', pc };
       }
+      if (act === 'stop') { this.wantStop = true; return { kind: 'stop', pc }; }
       if (act === 'go') { visit = true; continue; }
       if (act === 'step') {
         try { stepAny(); } catch (e) { if (!(e instanceof Fault)) throw e; return this._fault(c, e); }

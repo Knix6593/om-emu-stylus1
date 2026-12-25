@@ -56,6 +56,10 @@ export class BootLab {
     this.pads = new Map();
     this.stopReason = null;
     this.onTime = null;              // (labNs) after every move of lab time
+    this.bps = new Map();            // a debugger's breakpoints (src/boot/debug.mjs): pc -> (core) -> true to stop there
+    this.passPc = [-1, -1];          // per core: the breakpoint it stands at, already reported, so the next run goes on
+    this.stopCore = 0;               // the core the last stop is about
+    this.onSlice = null;             // () after every slice, before the next: may set stopReason (hangs, a trace's start)
     this.onCpu1 = false;             // a hook runs for the second core (onCore1Stop)
     mem.setStub({ read: (a, w, dbg) => this.mmioRead(a >>> 0, w, dbg), write: (a, v, w, dbg) => this.mmioWrite(a >>> 0, v, w, dbg) });
     // H-GATEANY: the interrupt controller presents at any instruction (src/dev/intc.mjs debug window +0x008 = 2), as
@@ -151,12 +155,22 @@ export class BootLab {
     return a;
   }
   syncBp() {
-    if (!this.bpDirty) return;
-    this.m.setBreakpoints([...this.hooks.keys()]); this.bpDirty = false;
-    if (this.cpu1Started) this.m.cores.addStops([...this.hooks.keys()].filter((p) => !this.m.cores.ctx[this.m.cores.second].halts.has(p)));
+    if (!this.bpDirty && !(this.bps.size && this.cpu1Started && !this.cpu1Synced)) return;
+    const all = [...new Set([...this.hooks.keys(), ...this.bps.keys()])];
+    this.m.setBreakpoints(all); this.bpDirty = false; this.cpu1Synced = !!this.cpu1Started;
+    if (this.cpu1Started) this.m.cores.addStops(all.filter((p) => !this.m.cores.ctx[this.m.cores.second].halts.has(p)));
+  }
+  // a breakpoint of the debugger at pc: true when the core stops there (once per arrival)
+  atBreak(pc, core) {
+    const bp = this.bps.get(pc), seen = this.passPc[core] === pc;
+    this.passPc[core] = -1;
+    if (!bp || seen || !bp(core)) return false;
+    this.passPc[core] = pc; this.stopCore = core;
+    return true;
   }
   // A stop of the second core at a hook's pc (src/core/cores.mjs onStop): the same hook, run with that core's registers
   onCore1Stop(pc) {
+    if (this.bps.size && this.atBreak(pc >>> 0, 1)) { this.stopReason = 'breakpoint'; return 'stop'; }
     const h = this.hooks.get(pc >>> 0); if (!h) return 'step';
     h.count++; this.onCpu1 = true;
     try { h.fn(this, pc); } finally { this.onCpu1 = false; }
@@ -167,11 +181,12 @@ export class BootLab {
   run({ maxInsns = Infinity, until = null, maxMs = Infinity, maxLabMs = Infinity, clock = () => performance.now() } = {}) {
     const m = this.m, labClock = m.devices.clock;
     const i0 = S.insns, t0 = clock(), lab0 = labClock.t; let iter = 0;
-    this.stopReason = null;
+    this.stopReason = null; this.stopCore = 0;
     for (;;) {
+      if (this.onSlice) this.onSlice();
       this.syncBp();
       if (S.insns - i0 >= maxInsns) return { why: 'limit', pc: R[PC] >>> 0 };
-      if (this.stopReason) return { why: this.stopReason, pc: R[PC] >>> 0 };
+      if (this.stopReason) return { why: this.stopReason, pc: (this.stopCore ? this.m.cores.regs()[PC] : R[PC]) >>> 0, ...(this.stopCore ? { core: this.stopCore } : {}) };
       if (labClock.t - lab0 >= maxLabMs * 1e6) return { why: 'labtime', pc: R[PC] >>> 0 };
       if ((++iter & 1023) === 0 && clock() - t0 > maxMs) return { why: 'maxMs', pc: R[PC] >>> 0 };
       const r = m.cont({ budget: this.slice });
@@ -186,10 +201,13 @@ export class BootLab {
       const st = m.lastStop();
       if (st.kind === 'break') {
         const pc = R[PC] >>> 0, h = this.hooks.get(pc);
-        if (!h) return { why: 'break', pc };
-        h.count++;
-        const act = h.fn(this, pc);
-        if (act === 'stop') return { why: 'hook:' + h.name, pc };
+        if (this.bps.size && this.atBreak(pc, 0)) return { why: 'breakpoint', pc };
+        if (!h && !this.bps.has(pc)) return { why: 'break', pc };
+        if (h) {
+          h.count++;
+          const act = h.fn(this, pc);
+          if (act === 'stop') return { why: 'hook:' + h.name, pc };
+        }
         if ((R[PC] >>> 0) === pc) {                             // an observer: step the instruction it stands on
           m.step();
           const s2 = m.lastStop();
@@ -198,8 +216,20 @@ export class BootLab {
         continue;
       }
       if (st.kind === 'fault') return { why: 'fault', code: st.code, pc: R[PC] >>> 0 };
+      if (st.kind === 'watch') { const w = m.watchHit(); return { why: 'watch', pc: w ? w.pc >>> 0 : R[PC] >>> 0, watch: w }; }
       return { why: st.kind, pc: R[PC] >>> 0 };
     }
+  }
+  // One instruction of core 0 (no interrupt taken), or the hook that stands in for it. Returns null, or a stop as run's
+  stepOne() {
+    const pc = R[PC] >>> 0, h = this.hooks.get(pc);
+    this.passPc[0] = -1; this.stopCore = 0;
+    if (h) { h.count++; h.fn(this, pc); if ((R[PC] >>> 0) !== pc) return null; }
+    this.m.step();
+    const st = this.m.lastStop();
+    if (st.kind === 'break') return null;
+    if (st.kind === 'watch') { this.m.dropPendingStop(); return { why: 'watch', pc, watch: this.m.watchHit() }; }
+    return { why: st.kind, code: st.code, pc: R[PC] >>> 0 };
   }
   idleSkip(ns) { const c = this.m.devices.clock; c.advance(c.t + ns, true); }
   labMs() { return this.m.devices.clock.t / 1e6; }

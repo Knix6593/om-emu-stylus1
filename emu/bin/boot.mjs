@@ -6,6 +6,16 @@
 //   node emu/bin/boot.mjs update [--ms 3000] [--no-ok] [--watch HEX[:NAME]]...   power-on with OK held: the update path
 //   node emu/bin/boot.mjs play OUTDIR STEP...                     scripted inputs and screenshots (OUTDIR/NAME.png)
 //   node emu/bin/boot.mjs crawl OUTDIR NAME STEP...               the menu tree from the screen the steps reach
+//   node emu/bin/boot.mjs debug [STEP...]                         stop, look, step and call (commands on stdin; help lists them)
+//   node emu/bin/boot.mjs compare OUTDIR STEP... --patch FILE     the same steps on the stock and the modded firmware
+//   node emu/bin/boot.mjs space [--ms 4000] [STEP...]             where in the main block a mod's new code can go
+// Testing (docs/boot-debug.md; every command takes them):
+//   --patch FILE      a mod (an EPM2Mod spec, bin/mkmod.mjs's or om-emu's), put on before the boot; repeatable, in order
+//   --js FILE         a JavaScript stand-in, export default (lab, dbg) => {}: a feature tried out before it is assembled
+//   --dump DIR        where a crash dump goes (default: OUTDIR/crash, else emu/out/crash); --no-dump none
+//   --hang MS         a CPU 0 that is not idle for MS of lab time is a crash too
+//   --trace-tail N    instructions before the crash in its trace.txt (default 4000; 0: no replay)
+//   --symbols FILE    names for addresses: IDA's .map, "ADDRESS NAME" lines, or {"name": "address"}; repeatable
 // Common options:
 //   --bin FILE        the .BIN (default: the model's in BLOBS.sha256, fw/old/OLY_E_101_1600_0000_0000.BIN): stock or a
 //                     patched build (the report names which); its OE blocks are the flash (host/boot.mjs readBin)
@@ -19,15 +29,19 @@
 //   --dial NAME       E111: the mode dial (P A S M IAUTO ART SCN MOVIE C1 C2; default P); the play step dial:NAME turns it
 //   --lens            E111: S-LENSMOVE off, the built-in lens's moves run natively (they never end: no motor)
 //   --boot-ms MS      play and crawl: the lab time before the first step (default 1500)
-// Play steps: w:MS (run lab time), key:NAME[:MS] (press for MS, default 120, release, then 400 ms), pin:HEX:LEVEL,
+// Play steps: dump:NAME (a dump of the camera as it stands, OUTDIR/NAME/), w:MS (run lab time), key:NAME[:MS] (press for MS, default 120, release, then 400 ms), pin:HEX:LEVEL,
 // adc:CH:VALUE (CH * for every input), port:HEX (the system controller's port levels), tilt:X:Y:Z or tilt:off,
 // shot:NAME. Play options: --gui-log 1|2 (the GUI's event lines between steps), --gui-lines N, --flash-log,
 // --card-log N. Crawl options: --depth (4), --maxlist (140), --maxshots (4000), --budget (150), --topmax (1000).
 // Exit status: report 0 when both kernels run, the start tasks Usr0..Usr4 finished and no fault (STAGE 2: PASS), 1 when
-// not; play and crawl 0 done, 2 a step stopped the run or was not understood; 2 a usage error.
+// not; play and crawl 0 done, 2 a step stopped the run or was not understood; compare 0 the same, 1 different;
+// 4 the camera crashed (its dump is written); 2 a usage error.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { parseArgs, UsageError } from '../checks/lib/args.mjs';
 import { takeModel, importLab } from '../host/modelarg.mjs';
 // (not checks/lib/env.mjs: it imports the HLE lab, which does not load on a body without a port; a usage error is
@@ -45,8 +59,13 @@ const COMMON = [
   { opt: '--rtc', type: 'str' }, { opt: '--tilt', type: 'str' }, { opt: '--fast', type: 'flag' }, { opt: '--cam', type: 'flag' },
   { opt: '--img', type: 'flag' }, { opt: '--take-fake', type: 'str' }, { opt: '--api-fake', type: 'str' }, { opt: '--no-flash-write', type: 'flag' },
   { opt: '--card-detect', type: 'int' }, { opt: '--dial', type: 'str' }, { opt: '--lens', type: 'flag' }, { opt: '--boot-ms', type: 'number', default: 1500 },
+  { opt: '--patch', type: 'path', repeat: true }, { opt: '--js', type: 'path', repeat: true }, { opt: '--symbols', type: 'path', repeat: true },
+  { opt: '--dump', type: 'path' }, { opt: '--no-dump', type: 'flag' }, { opt: '--hang', type: 'number' }, { opt: '--trace-tail', type: 'int', default: 4000 },
 ];
 const SPECS = {
+  debug: [{ name: 'steps', positional: true, rest: true }],
+  compare: [{ name: 'outdir', positional: true }, { name: 'steps', positional: true, rest: true }],
+  space: [{ opt: '--ms', type: 'number', default: 4000 }, { opt: '--min', type: 'int', default: 64 }, { name: 'steps', positional: true, rest: true }],
   report: [{ opt: '--ms', type: 'number', default: 2000 }],
   update: [{ opt: '--ms', type: 'number', default: 3000 }, { opt: '--no-ok', type: 'flag' }, { opt: '--watch', type: 'str', repeat: true }],
   play: [{ opt: '--gui-log', type: 'int' }, { opt: '--gui-lines', type: 'int', default: 12 }, { opt: '--flash-log', type: 'flag' },
@@ -56,12 +75,15 @@ const SPECS = {
     { name: 'outdir', positional: true }, { name: 'name', positional: true }, { name: 'steps', positional: true, rest: true }],
 };
 const cmd = argv[0];
-if (!SPECS[cmd]) fail(2, `usage: ${PROG} report|update|play|crawl ... (${cmd === undefined ? 'no command' : `unknown command ${cmd}`}; the header says more)`);
+if (!SPECS[cmd]) fail(2, `usage: ${PROG} report|update|play|crawl|debug|compare|space ... (${cmd === undefined ? 'no command' : `unknown command ${cmd}`}; the header says more)`);
 let opts;
 try { opts = parseArgs(`${PROG} ${cmd}`, argv.slice(1), [...COMMON, ...SPECS[cmd]]); } catch (e) {
   if (!(e instanceof UsageError)) throw e;
   process.stderr.write(`${PROG}: ${e.message}\n${e.usage ? `${e.usage}\n` : ''}`); process.exit(2);
 }
+
+// compare: this command's play, twice, each in a process of its own (a machine is one per process)
+if (cmd === 'compare') { const { compare } = await import('../host/bootcompare.mjs'); process.exit(compare(process.argv[1], argv.slice(1), opts)); }
 
 const host = await importLab(PROG, new URL('../host/boot.mjs', import.meta.url).href);
 const body = await importLab(PROG, new URL(BOOTS[MODEL], import.meta.url).href), { tasks } = body, createBody = body[`create${MODEL}`];
@@ -69,6 +91,7 @@ const { compose } = await import('../src/boot/e101screen.mjs');
 const { KEYS, press, release, DIAL, setDial } = await import(`../src/boot/${MODEL.toLowerCase()}keys.mjs`);
 const { buildFat16, listFat } = await import('../src/boot/e101card.mjs');
 const { MODELS } = await import('../src/fw/models.mjs');
+const bootdump = await import('../host/bootdump.mjs');
 const { binPin, REPO } = await import('../host/blobs.mjs');
 const { R, S, PC, A1, D0, h8 } = await import('../src/boot/bootlab.mjs');
 
@@ -76,7 +99,17 @@ const { R, S, PC, A1, D0, h8 } = await import('../src/boot/bootlab.mjs');
 const pin = binPin(MODELS[MODEL]);
 const binFile = opts.bin ?? (pin && path.join(REPO, pin.rel));
 if (!binFile || !fs.existsSync(binFile)) fail(3, `no .BIN: give --bin FILE (or put ${pin ? pin.rel : MODELS[MODEL].bin} in place)`);
-const fw = host.readBin(binFile, MODEL);
+const fw = host.readBin(binFile, MODEL), stockRom = fw.rom;
+const { BootDebug, readSymbols } = await import('../src/boot/debug.mjs');
+let mods = null;
+if (opts.patch.length) {
+  const { applyMods, PatchRefused } = await import('../src/boot/mods.mjs');
+  try { mods = applyMods(opts.patch.map((f) => ({ name: path.basename(f), text: fs.readFileSync(f, 'utf8') })), fw.blocks, { sha256: crypto.createHash('sha256').update(fs.readFileSync(binFile)).digest('hex') }); }
+  catch (x) { if (x instanceof PatchRefused || x.code === 'ENOENT') fail(2, `--patch refused: ${x.message}`); throw x; }
+  const i = fw.blocks.findIndex((b) => b.data === fw.rom);
+  fw.blocks = mods.blocks; fw.rom = mods.blocks[i].data; fw.stock = false; fw.sha256 = crypto.createHash('sha256').update(fw.rom).digest('hex');
+  process.stderr.write(mods.mods.map((m) => `mod: ${m.name ?? m.file}: ${m.ops} changes, ${m.bytes} bytes\n`).join(''));
+}
 // the options of the body
 const list = (s, f) => (s === undefined ? undefined : s === 'none' ? [] : s.split(',').filter(Boolean).map(f));
 const stateFile = opts.state ?? null;
@@ -96,12 +129,68 @@ const bodyOpts = {
 if (opts.dial !== undefined && !DIAL?.[opts.dial]) fail(2, `--dial ${opts.dial}: ${DIAL ? `one of ${Object.keys(DIAL).join(', ')}` : `${MODEL} has no mode dial`}`);
 const e = createBody({ ...bodyOpts, ...(opts.dial ? { dial: opts.dial } : {}), ...(opts.lens ? { lens: true } : {}) });
 const labMs = () => e.labMs();
+// the debugger and the crash dump (docs/boot-debug.md)
+const symbols = new Map(mods ? mods.mods.flatMap((m) => m.symbols) : []); for (const f of opts.symbols) for (const [a, n] of readSymbols(fs.readFileSync(f, 'utf8'))) symbols.set(a, n);
+const dbg = new BootDebug(e, { base: body.IMAGE_BASE, symbols });
+dbg.watchCrashes({ hangMs: opts.hang ?? null });
+for (const f of opts.js) (await import(pathToFileURL(path.resolve(f)).href)).default(e, dbg);
+const REPLAY = process.env.OM_BOOT_REPLAY ? JSON.parse(process.env.OM_BOOT_REPLAY) : null;       // the replay of a crash, below
+if (REPLAY) {
+  const before = e.onSlice; let on = false;
+  e.onSlice = () => { before(); if (!on && S.insns >= REPLAY.from) { on = true; dbg.trace(REPLAY.n); } };
+}
+const dumpDir = opts.no_dump ? null : opts.dump ?? path.join(opts.outdir ?? path.join(REPO, 'emu/out'), 'crash');
+const about = [`${MODEL}, ${path.basename(binFile)}${fw.stock ? ' (stock)' : ` (main block ${fw.sha256.slice(0, 16)}, not stock)`}`, ...(mods ? mods.mods.map((m) => `mod: ${m.name ?? m.file}`) : []), `command: boot.mjs ${process.argv.slice(2).join(' ')}`];
+const frameNow = () => { try { return compose(e); } catch { return null; } };
+// A run ended: when it is a crash, its dump, then the exit. The boot lab is deterministic, so the same command run again
+// goes the same way; that second run is what records the instructions before the crash, and the first is not slowed
+function ifCrashed(r, { exit = true } = {}) {
+  const crash = dbg.crashOf(r); if (!crash) return false;
+  if (REPLAY) { fs.writeFileSync(REPLAY.out, JSON.stringify({ insns: S.insns, pc: crash.pc, kind: crash.kind, tail: dbg.traceTail() })); process.exit(0); }
+  console.log(`CRASH: ${crash.title}\n  at ${dbg.name(crash.pc)} (${h8(crash.pc)}), CPU ${crash.core}, lab ms ${labMs().toFixed(1)}`);
+  if (dumpDir) {
+    let trace = null;
+    if (opts.trace_tail > 0 && exit && crash.kind !== 'hang') {
+      const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'om-emu-')), 'trace.json');
+      spawnSync(process.execPath, process.argv.slice(1), { stdio: 'ignore', env: { ...process.env, OM_BOOT_REPLAY: JSON.stringify({ from: Math.max(0, S.insns - 40000 - opts.trace_tail), n: opts.trace_tail, out }) } });
+      if (fs.existsSync(out)) { const t = JSON.parse(fs.readFileSync(out, 'utf8')); if (t.insns === S.insns && t.pc === crash.pc) trace = t.tail; else console.log('  (the replay went another way, so there is no trace)'); }
+      fs.rmSync(path.dirname(out), { recursive: true, force: true });
+    }
+    bootdump.writeDump(dbg, crash, dumpDir, { tasks, frame: frameNow(), about, trace });
+    console.log(`  dump: ${dumpDir}/ (crash.txt first)`);
+  }
+  if (exit) process.exit(4);
+  return true;
+}
 const CON = (s) => s.split('\n').filter((l) => !/TAG_NOT_EXIST|^ 0000/.test(l));
+
+// one scripted input (the header's play steps)
+function doStep(step, run) {
+  const f = step.split(':');
+  if (f[0] === 'w') { if (!(Number(f[1]) > 0)) { console.log('bad step', step); process.exit(2); } run(Number(f[1])); }
+  else if (f[0] === 'pin') e.pins.set(parseInt(f[1], 16), Number(f[2]));
+  else if (f[0] === 'adc') { if (f[1] === '*') e.adc.fill(Number(f[2])); else e.adc[Number(f[1])] = Number(f[2]); }
+  else if (f[0] === 'tilt') e.tilt = f[1] === 'off' ? null : [Number(f[1]), Number(f[2]), Number(f[3])];
+  else if (f[0] === 'port') e.setPorts(parseInt(f[1], 16));
+  else if (f[0] === 'key') { if (!KEYS[f[1]]) { console.log('unknown key', f[1]); process.exit(2); } press(e, f[1]); run(Number(f[2] || 120)); release(e, f[1]); run(400); }
+  else if (f[0] === 'dial') { if (!DIAL?.[f[1]]) { console.log('unknown dial position', f[1]); process.exit(2); } setDial(e, f[1]); }
+  else if (f[0] === 'shot') { const file = path.join(opts.outdir ?? '.', f[1] + '.png'); if (!REPLAY) host.writePng(file, compose(e)); console.log('shot', file, 'osd runs', e.osd.runs, e.videoRom != null ? 'rom picture 0x' + e.videoRom.toString(16) : ''); }
+  else if (f[0] === 'dump') { const d = path.join(opts.outdir ?? '.', f[1]); if (!REPLAY) bootdump.writeDump(dbg, { kind: 'asked', core: 0, pc: R[PC] >>> 0, title: 'a dump asked for, not a crash', detail: '' }, d, { tasks, frame: frameNow(), about }); console.log('dump', d); }
+  else { console.log('unknown step', step); process.exit(2); }
+}
+
+if (cmd === 'debug') { const { debugSession } = await import('../host/bootrepl.mjs'); await debugSession({ dbg, e, opts, doStep, tasks, ifCrashed, codeAt: bootdump.codeAt, disasm: bootdump.disasm, stackText: bootdump.stackText, withNames: bootdump.withNames }); process.exit(0); }
+if (cmd === 'space') {
+  const { freeSpace } = await import('../src/boot/space.mjs');
+  freeSpace({ e, base: body.IMAGE_BASE, stock: stockRom, min: opts.min, go: () => { const run = (ms) => { const r = e.run({ maxLabMs: ms, maxMs: 600000 }); ifCrashed(r); }; run(opts.ms); for (const st of opts.steps) doStep(st, run); }, print: (l) => console.log(l) });
+  process.exit(0);
+}
 
 if (cmd === 'report') {
   const t0 = Date.now();
   const r = e.run({ maxLabMs: opts.ms, maxMs: 300000 });
   const con = CON(e.console);
+  if (dbg.crashOf(r)) { console.log('console:\n  ' + con.slice(-20).join('\n  ')); ifCrashed(r); }
   process.stderr.write(`image: ${path.basename(binFile)} ${fw.stock ? '(stock)' : `(main block ${fw.sha256.slice(0, 16)}, not stock)`}\n`);   // stderr: the report's lines are the run's alone
   console.log('stop:', JSON.stringify(r), '| lab ms', labMs().toFixed(1), '| wall ms', Date.now() - t0, '| insns cpu0', S.insns, 'cpu1', e.m.cores.state().insns);
   console.log('console (' + con.length + ' lines, prm tag messages left out):\n  ' + con.join('\n  '));
@@ -133,6 +222,7 @@ if (cmd === 'update') {
   const seen = {};
   for (const [p, n] of Object.entries(W)) e.hook(parseInt(p, 16), 'w' + p, () => { if (!seen[p]) console.log(`t=${labMs().toFixed(3)} ms first reach ${p}: ${n}`); seen[p] = (seen[p] || 0) + 1; });
   const r = e.run({ maxLabMs: opts.ms, maxMs: 600000 });
+  ifCrashed(r);
   console.log('stop:', JSON.stringify(r), 'lab ms', labMs().toFixed(1));
   console.log('console:\n  ' + CON(e.console).join('\n  '));
   console.log('counts', JSON.stringify(seen));
@@ -158,19 +248,10 @@ if (cmd === 'play') {
     e.hook(GUILOG[1], 'guilogv', () => { const s = e.cstr(R[A1] >>> 0, 60); if (/RCV_EV|key_event|keyID|state = /.test(s)) glog.push(`${labMs().toFixed(0)} ${s} ${h8(R[D0])}`); });
     e.hook(GUILOG[0], 'guilog', () => { const s = e.cstr(R[A1] >>> 0, 60); if (opts.gui_log === 2 && !/getSetting|TouchPanel|EXCLUSIVE|waitEvent|isBackLight|NormalProc|updateResearch|getKeyState|getMedia|getExistMedia/.test(s)) glog.push(`${labMs().toFixed(0)} ${s}`); });
   }
-  const run = (ms) => { const r = e.run({ maxLabMs: ms, maxMs: 600000 }); if (r.why !== 'labtime') { console.log('STOP', JSON.stringify(r)); process.exit(2); } };
+  const run = (ms) => { const r = e.run({ maxLabMs: ms, maxMs: 600000 }); ifCrashed(r); if (r.why !== 'labtime') { console.log('STOP', JSON.stringify(r)); process.exit(2); } };
   run(opts.boot_ms);
   for (const step of opts.steps) {
-    const f = step.split(':');
-    if (f[0] === 'w') { if (!(Number(f[1]) > 0)) { console.log('bad step', step); process.exit(2); } run(Number(f[1])); }
-    else if (f[0] === 'pin') e.pins.set(parseInt(f[1], 16), Number(f[2]));
-    else if (f[0] === 'adc') { if (f[1] === '*') e.adc.fill(Number(f[2])); else e.adc[Number(f[1])] = Number(f[2]); }
-    else if (f[0] === 'tilt') e.tilt = f[1] === 'off' ? null : [Number(f[1]), Number(f[2]), Number(f[3])];
-    else if (f[0] === 'port') e.setPorts(parseInt(f[1], 16));
-    else if (f[0] === 'key') { if (!KEYS[f[1]]) { console.log('unknown key', f[1]); process.exit(2); } press(e, f[1]); run(Number(f[2] || 120)); release(e, f[1]); run(400); }
-    else if (f[0] === 'dial') { if (!DIAL?.[f[1]]) { console.log('unknown dial position', f[1]); process.exit(2); } setDial(e, f[1]); }
-    else if (f[0] === 'shot') { const file = path.join(out, f[1] + '.png'); host.writePng(file, compose(e)); console.log('shot', file, 'osd runs', e.osd.runs, e.videoRom != null ? 'rom picture 0x' + e.videoRom.toString(16) : ''); }
-    else { console.log('unknown step', step); process.exit(2); }
+    doStep(step, run);
     if (glog.length) console.log(`[${step}] ` + glog.splice(0).slice(-opts.gui_lines).join(' | '));
   }
   if (e.flashLog.length && opts.flash_log) console.log(e.flashLog.join('\n'));
@@ -198,7 +279,7 @@ if (cmd === 'play') {
     console.log(`${NAME}: ${shots} screens, ${keys} keys, lab ms ${labMs().toFixed(0)}, firmware errors ${e.errLog.length}, notes ${log.filter((l) => l.note).map((l) => l.name + ':' + l.note).join(' | ').slice(0, 300)}`);
     process.exit(code);
   };
-  const run = (ms) => { const r = e.run({ maxLabMs: ms, maxMs: 3600000 }); if (r.why !== 'labtime') { log.push({ name: 'STOP', note: JSON.stringify(r) }); finish(2); } };
+  const run = (ms) => { const r = e.run({ maxLabMs: ms, maxMs: 3600000 }); ifCrashed(r); if (r.why !== 'labtime') { log.push({ name: 'STOP', note: JSON.stringify(r) }); finish(2); } };
   const hash = () => { frame = compose(e); return crypto.createHash('sha1').update(frame.rgb).digest('hex').slice(0, 16); };
   // the frame the same in two looks 100 ms apart (at least 300 ms, at most 2500 ms)
   const settle = () => { run(200); let h = hash(); for (let t = 200; t < 2500; t += 100) { run(100); const h2 = hash(); if (h2 === h && t >= 300) return h; h = h2; } return h; };
